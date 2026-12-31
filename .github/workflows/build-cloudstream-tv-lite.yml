@@ -3,7 +3,7 @@ name: Build CloudStream TV-LITE APK
 on:
   workflow_dispatch:
   push:
-    branches: [master, main]
+    branches: [master, main, tv-lite]
 
 permissions:
   contents: write
@@ -21,117 +21,85 @@ jobs:
       - name: Setup Java 21
         uses: actions/setup-java@v4
         with:
-          distribution: "temurin"
+          distribution: temurin
           java-version: "21"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Detect CloudStream version from libs.versions.toml
+      - name: Detect application version
+        shell: bash
         run: |
-          APP_VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' gradle/libs.versions.toml 2>/dev/null | head -n 1 || true)
-          if [ -z "$APP_VERSION" ]; then
-            APP_VERSION=$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || date +%Y.%m.%d)
+          set -euo pipefail
+          APP_VERSION=$(awk -F '"' '/^versionName[[:space:]]*=/ { print $2; exit }' gradle/libs.versions.toml)
+          if [[ -z "$APP_VERSION" ]]; then
+            APP_VERSION=$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)
           fi
-          echo "APP_VERSION=$APP_VERSION" >> $GITHUB_ENV
-          echo "### Building CloudStream TV-LITE v${APP_VERSION}" >> $GITHUB_STEP_SUMMARY
+          if [[ -z "$APP_VERSION" ]]; then
+            APP_VERSION=$(date +%Y.%m.%d)
+          fi
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "### Building CloudStream TV-LITE v${APP_VERSION}" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Apply Extra TV-LITE Size Optimizations (Non-Destructive)
-        run: |
-          python3 - << 'EOF'
-          from pathlib import Path
-
-          gradle_file = Path("app/build.gradle.kts")
-          gradle_text = gradle_file.read_text(encoding="utf-8")
-
-          extra_lite_block = """
-          // === Extra TV-LITE CI Optimizations (keeps tvLite keystore & .tvlite flavor intact) ===
-          android {
-              defaultConfig {
-                  // Keep only English & Hindi to strip 40+ unused translation locales
-                  resourceConfigurations.clear()
-                  resourceConfigurations += listOf("en", "hi")
-              }
-              splits {
-                  abi {
-                      isEnable = true
-                      reset()
-                      include("armeabi-v7a", "arm64-v8a")
-                      // Skip universal fat APK to speed up builds and keep Releases lightweight
-                      isUniversalApk = false
-                  }
-              }
-              packaging {
-                  jniLibs {
-                      useLegacyPackaging = true
-                      // Strip heavy native libass ASS/SSA renderer (standard SRT/VTT subtitles still work natively)
-                      excludes += listOf("**/libass*.so", "**/libass_jni*.so")
-                  }
-                  resources {
-                      excludes += listOf(
-                          "META-INF/*.kotlin_module",
-                          "META-INF/LICENSE*",
-                          "META-INF/NOTICE*",
-                          "DebugProbesKt.bin",
-                          "kotlin-tooling-metadata.json"
-                      )
-                  }
-              }
-              buildTypes {
-                  getByName("release") {
-                      // Use committed tvLite keystore if present; fallback to debug keystore only if missing
-                      if (!signingConfigs.names.contains("tvLite")) {
-                          signingConfig = signingConfigs.getByName("debug")
-                      }
-                  }
-              }
-          }
-          """
-
-          if "Extra TV-LITE CI Optimizations" not in gradle_text:
-              gradle_file.write_text(gradle_text + "\n" + extra_lite_block, encoding="utf-8")
-              print("Applied extra TV-LITE optimizations to app/build.gradle.kts.")
-          EOF
-
-      - name: Build TV-LITE Stable Release APKs (armeabi-v7a & arm64-v8a)
+      - name: Build TV-LITE stable release APKs
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleStableRelease --no-daemon --stacktrace
 
-      - name: Publish TV-LITE APKs to GitHub Releases
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare and validate release APKs
+        shell: bash
         run: |
-          TAG="v${APP_VERSION}-tvlite"
+          set -euo pipefail
+          SOURCE_DIR="app/build/outputs/apk/stable/release"
           OUT_DIR="release_apks"
           mkdir -p "$OUT_DIR"
 
-          for apk in $(find app/build/outputs/apk/stable/release -name "*.apk" | sort); do
-            base=$(basename "$apk")
-            if echo "$base" | grep -q "armeabi-v7a"; then
-              cp "$apk" "$OUT_DIR/CloudStream-TVLITE-v${APP_VERSION}-armeabi-v7a.apk"
-            elif echo "$base" | grep -q "arm64-v8a"; then
-              cp "$apk" "$OUT_DIR/CloudStream-TVLITE-v${APP_VERSION}-arm64-v8a.apk"
-            else
-              cp "$apk" "$OUT_DIR/CloudStream-TVLITE-v${APP_VERSION}-${base}"
+          mapfile -t APK_FILES < <(find "$SOURCE_DIR" -type f -name '*.apk' -print | sort)
+          if (( ${#APK_FILES[@]} == 0 )); then
+            echo "::error::No APK files found in ${SOURCE_DIR}; stable release build did not produce installable APKs."
+            exit 1
+          fi
+
+          for abi in armeabi-v7a arm64-v8a; do
+            matching_apk=""
+            for apk in "${APK_FILES[@]}"; do
+              if [[ "$(basename "$apk")" == *"$abi"* ]]; then
+                matching_apk="$apk"
+                break
+              fi
+            done
+            if [[ -z "$matching_apk" ]]; then
+              echo "::error::No ${abi} APK found in ${SOURCE_DIR}; expected both TV-LITE ABI splits."
+              exit 1
             fi
+            cp "$matching_apk" "$OUT_DIR/CloudStream-TVLITE-v${APP_VERSION}-${abi}.apk"
           done
 
           ls -lh "$OUT_DIR"
+          ls -lh "$OUT_DIR" >> "$GITHUB_STEP_SUMMARY"
 
-          NOTES="Lightweight Android TV Release APKs built from your TV-LITE fork (CloudStream v${APP_VERSION}).
-          - **32-bit Google TV (TCL 32S5500, etc.):** install \`armeabi-v7a\` APK
-          - **64-bit Google TV:** install \`arm64-v8a\` APK
-          - Signed with your \`tvLite\` keystore (\`.tvlite\` package ID — installs alongside official CloudStream).
-          - Stripped: x86/x86_64 ABIs, universal fat APK, 40+ unused locales, and native \`libass\` bloat."
+      - name: Publish TV-LITE APKs as the latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="v${APP_VERSION}-tvlite"
+          NOTES="Lightweight Android TV release APKs for CloudStream v${APP_VERSION}.
+
+          - armeabi-v7a APK for 32-bit Android TV devices; arm64-v8a for 64-bit devices.
+          - Signed with the tvLite keystore and uses the separate .tvlite package ID.
+          - Includes English and Hindi resources; only ARM ABI splits are built.
+          - Search, streaming, and subtitle support are retained."
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$OUT_DIR"/*.apk --clobber
+            gh release upload "$TAG" release_apks/*.apk --clobber
+            gh release edit "$TAG" --title "CloudStream TV-LITE v${APP_VERSION}" \
+              --notes "$NOTES" --draft=false --latest
           else
-            gh release create "$TAG" "$OUT_DIR"/*.apk \
+            gh release create "$TAG" release_apks/*.apk \
               --title "CloudStream TV-LITE v${APP_VERSION}" \
-              --notes "$NOTES"
+              --notes "$NOTES" --latest --target "$GITHUB_SHA"
           fi
 
-          echo "### Published Release \`$TAG\`" >> $GITHUB_STEP_SUMMARY
-          ls -lh "$OUT_DIR" >> $GITHUB_STEP_SUMMARY
+          echo "### Published Latest Release \`${TAG}\`" >> "$GITHUB_STEP_SUMMARY"

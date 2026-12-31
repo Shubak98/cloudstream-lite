@@ -7,7 +7,6 @@ import com.lagradost.cloudstream3.CloudStreamApp.Companion.context
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.getKey
 import com.lagradost.cloudstream3.CloudStreamApp.Companion.setKey
 import com.lagradost.cloudstream3.R
-import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.safe
@@ -16,8 +15,10 @@ import com.lagradost.cloudstream3.plugins.PluginManager.getPluginSanitizedFileNa
 import com.lagradost.cloudstream3.plugins.PluginManager.unloadPlugin
 import com.lagradost.cloudstream3.ui.settings.extensions.REPOSITORIES_KEY
 import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.File
@@ -142,13 +143,17 @@ object RepositoryManager {
         } else if (fixedUrl.matches("^[a-zA-Z0-9!_-]+$".toRegex())) {
             safeAsync {
                 if (fixedUrl.startsWith("!")) {
-                    val response = app.get("https://py.md/${fixedUrl.removePrefix("!")}", allowRedirects = false)
+                    val response = withContext(Dispatchers.IO) {
+                        app.get("https://py.md/${fixedUrl.removePrefix("!")}", allowRedirects = false)
+                    }
                     val url = response.headers["Location"] ?: return@safeAsync null
                     if (url.startsWith("https://py.md/404")) return@safeAsync null
                     if (url.removeSuffix("/") == "https://py.md") return@safeAsync null
                     return@safeAsync url
                 } else {
-                    val response = app.get("https://cutt.ly/${fixedUrl}", allowRedirects = false)
+                    val response = withContext(Dispatchers.IO) {
+                        app.get("https://cutt.ly/${fixedUrl}", allowRedirects = false)
+                    }
                     val url = response.headers["Location"] ?: return@safeAsync null
                     if (url.startsWith("https://cutt.ly/404")) return@safeAsync null
                     if (url.removeSuffix("/") == "https://cutt.ly") return@safeAsync null
@@ -160,17 +165,21 @@ object RepositoryManager {
 
     suspend fun parseRepository(url: String): Repository? {
         return safeAsync {
-            // Take manifestVersion and such into account later
-            app.get(convertRawGitUrl(url), cacheTime = 15, cacheUnit = TimeUnit.MINUTES)
-                .parsedSafe<Repository>()
+            withContext(Dispatchers.IO) {
+                // Take manifestVersion and such into account later
+                app.get(convertRawGitUrl(url), cacheTime = 15, cacheUnit = TimeUnit.MINUTES)
+                    .parsedSafe<Repository>()
+            }
         }
     }
 
     private suspend fun parsePlugins(pluginUrls: String): List<SitePlugin> {
         // Take manifestVersion and such into account later
         return try {
-            app.get(convertRawGitUrl(pluginUrls), cacheTime = 15, cacheUnit = TimeUnit.MINUTES)
-                .parsed<Array<SitePlugin>>().toList()
+            withContext(Dispatchers.IO) {
+                app.get(convertRawGitUrl(pluginUrls), cacheTime = 15, cacheUnit = TimeUnit.MINUTES)
+                    .parsed<Array<SitePlugin>>().toList()
+            }
         } catch (t: Throwable) {
             logError(t)
             emptyList()
@@ -181,13 +190,16 @@ object RepositoryManager {
      * Gets all plugins from repositories and pairs them with the repository url
      */
     suspend fun getRepoPlugins(repositoryData: RepositoryData): List<PluginWrapper>? {
-        val repo = parseRepository(repositoryData.url) ?: return null
-        val list = repo.pluginLists.amap { url ->
-            parsePlugins(url).map {
-                PluginWrapper(repo, repositoryData, it)
+        return withContext(Dispatchers.IO) {
+            val repo = parseRepository(repositoryData.url) ?: return@withContext null
+            val list = mutableListOf<PluginWrapper>()
+            repo.pluginLists.forEach { url ->
+                list.addAll(parsePlugins(url).map {
+                    PluginWrapper(repo, repositoryData, it)
+                })
             }
-        }.flatten()
-        return list
+            list
+        }
     }
 
     suspend fun downloadPluginToFile(
@@ -197,45 +209,47 @@ object RepositoryManager {
         expectedFileHash: String?
     ): File? {
         return safeAsync {
-            val parentDir = file.parentFile ?: return@safeAsync null
-            parentDir.mkdirs()
+            withContext(Dispatchers.IO) {
+                val parentDir = file.parentFile ?: return@withContext null
+                parentDir.mkdirs()
 
-            // Prevent corrupting the plugin file if the operation fails
-            val tempFile = File.createTempFile(file.name, ".tmp", context.cacheDir)
+                // Prevent corrupting the plugin file if the operation fails
+                val tempFile = File.createTempFile(file.name, ".tmp", context.cacheDir)
 
-            val body = app.get(convertRawGitUrl(pluginUrl)).okhttpResponse.body
+                val body = app.get(convertRawGitUrl(pluginUrl)).okhttpResponse.body
 
-            body.byteStream().use { body ->
-                tempFile.outputStream().use { fileSteam ->
-                    body.copyTo(fileSteam)
+                body.byteStream().use { body ->
+                    tempFile.outputStream().use { fileSteam ->
+                        body.copyTo(fileSteam)
+                    }
                 }
-            }
 
-            if (expectedFileHash != null) {
-                val downloadHash = sha256(tempFile)
-                if (expectedFileHash != downloadHash) {
-                    tempFile.delete()
-                    throw IllegalStateException("Extension hash mismatch when validating '${file.name}'! Expected: '$expectedFileHash', got: '$downloadHash'.")
+                if (expectedFileHash != null) {
+                    val downloadHash = sha256(tempFile)
+                    if (expectedFileHash != downloadHash) {
+                        tempFile.delete()
+                        throw IllegalStateException("Extension hash mismatch when validating '${file.name}'! Expected: '$expectedFileHash', got: '$downloadHash'.")
+                    }
                 }
-            }
 
-            // We prefer the operation to be atomic
-            try {
-                Files.move(
-                    tempFile.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE
-                )
-            } catch (_: AtomicMoveNotSupportedException) {
-                Files.move(
-                    tempFile.toPath(),
-                    file.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING
-                )
-            }
+                // We prefer the operation to be atomic
+                try {
+                    Files.move(
+                        tempFile.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: AtomicMoveNotSupportedException) {
+                    Files.move(
+                        tempFile.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
 
-            file
+                file
+            }
         }
     }
 

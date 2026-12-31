@@ -38,7 +38,6 @@ import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.actions.VideoClickAction
 import com.lagradost.cloudstream3.actions.VideoClickActionHolder
-import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.mvvm.debugPrint
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.safe
@@ -59,8 +58,11 @@ import com.lagradost.cloudstream3.utils.downloader.DownloadFileManagement.saniti
 import com.lagradost.cloudstream3.utils.extractorApis
 import com.lagradost.cloudstream3.utils.txt
 import dalvik.system.PathClassLoader
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import java.io.File
@@ -118,6 +120,19 @@ object PluginManager {
     const val TAG = "PluginManager"
 
     private var hasCreatedNotChanel = false
+
+    private suspend fun getAllOnlinePlugins(): List<PluginWrapper> {
+        val repositories = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
+            ?: emptyArray()) + PREBUILT_REPOSITORIES
+        val plugins = mutableListOf<PluginWrapper>()
+
+        repositories.forEachIndexed { index, repository ->
+            getRepoPlugins(repository)?.let(plugins::addAll)
+            if (index < repositories.lastIndex) delay(150)
+        }
+
+        return plugins.distinctBy { it.plugin.url }
+    }
 
     /**
      * Store data about the plugin for fetching later
@@ -278,12 +293,7 @@ object PluginManager {
         ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(activity)
         afterPluginsLoadedEvent.invoke(false)
 
-        val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
-            ?: emptyArray()) + PREBUILT_REPOSITORIES
-
-        val onlinePlugins = urls.toList().amap {
-            getRepoPlugins(it) ?: emptyList()
-        }.flatten().distinctBy { it.plugin.url }
+        val onlinePlugins = getAllOnlinePlugins()
 
         // Iterates over all offline plugins, compares to remote repo and returns the plugins which are outdated
         val outdatedPlugins = getPluginsOnline().map { savedData ->
@@ -302,7 +312,7 @@ object PluginManager {
 
         val updatedPlugins = mutableListOf<String>()
 
-        outdatedPlugins.amap { pluginData ->
+        outdatedPlugins.forEachIndexed { index, pluginData ->
             if (pluginData.isDisabled) {
                 //updatedPlugins.add(activity.getString(R.string.single_plugin_disabled, pluginData.onlineData.second.name))
                 unloadPlugin(pluginData.savedData.filePath)
@@ -319,6 +329,7 @@ object PluginManager {
                         updatedPlugins.add(pluginData.onlineData.plugin.name)
                 }
             }
+            if (index < outdatedPlugins.lastIndex) delay(150)
         }
 
         main {
@@ -356,11 +367,7 @@ object PluginManager {
         assertNonRecursiveCallstack()
 
         val newDownloadPlugins = mutableListOf<String>()
-        val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
-            ?: emptyArray()) + PREBUILT_REPOSITORIES
-        val onlinePlugins = urls.toList().amap {
-            getRepoPlugins(it)?.toList() ?: emptyList()
-        }.flatten().distinctBy { it.plugin.url }
+        val onlinePlugins = getAllOnlinePlugins()
 
         val providerLang = activity.getApiProviderLangSettings()
         //Log.i(TAG, "providerLang => ${providerLang.toJson()}")
@@ -379,7 +386,14 @@ object PluginManager {
             }
 
             //Omit already existing plugins
-            if (getPluginPath(activity, sitePlugin.internalName, onlineData.repositoryData.url).exists()) {
+            val pluginExists = withContext(Dispatchers.IO) {
+                getPluginPath(
+                    activity,
+                    sitePlugin.internalName,
+                    onlineData.repositoryData.url
+                ).exists()
+            }
+            if (pluginExists) {
                 Log.i(TAG, "Skip > ${sitePlugin.internalName}")
                 return@mapNotNull null
             }
@@ -418,7 +432,7 @@ object PluginManager {
         }
         //Log.i(TAG, "notDownloadedPlugins => ${notDownloadedPlugins.toJson()}")
 
-        notDownloadedPlugins.amap { pluginData ->
+        notDownloadedPlugins.forEachIndexed { index, pluginData ->
             downloadPlugin(
                 activity,
                 pluginData.onlineData.plugin.url,
@@ -430,6 +444,7 @@ object PluginManager {
                 if (success)
                     newDownloadPlugins.add(pluginData.onlineData.plugin.name)
             }
+            if (index < notDownloadedPlugins.lastIndex) delay(150)
         }
 
         main {
@@ -463,13 +478,14 @@ object PluginManager {
     suspend fun ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(context: Context) {
         assertNonRecursiveCallstack()
 
-        // Load all plugins as fast as possible!
-        (getPluginsOnline()).toList().amap { pluginData ->
+        val plugins = getPluginsOnline().toList()
+        plugins.forEachIndexed { index, pluginData ->
             loadPlugin(
                 context,
                 File(pluginData.filePath),
                 pluginData
             )
+            if (index < plugins.lastIndex) delay(150)
         }
     }
 
@@ -508,8 +524,8 @@ object PluginManager {
 
         val dir = File(LOCAL_PLUGINS_PATH)
 
-        if (!dir.exists()) {
-            val res = dir.mkdirs()
+        if (!withContext(Dispatchers.IO) { dir.exists() }) {
+            val res = withContext(Dispatchers.IO) { dir.mkdirs() }
             if (!res) {
                 Log.w(TAG, "Failed to create local directories")
                 // We have tried to load local plugins, but exit early.
@@ -519,7 +535,7 @@ object PluginManager {
             }
         }
 
-        val sortedPlugins = dir.listFiles()
+        val sortedPlugins = withContext(Dispatchers.IO) { dir.listFiles() }
         // Always sort plugins alphabetically for reproducible results
 
         Log.d(TAG, "Files in '${LOCAL_PLUGINS_PATH}' folder: ${sortedPlugins?.size}")
@@ -527,15 +543,20 @@ object PluginManager {
         // Use app-specific external files directory and copy the file there.
         // We have to do this because on Android 14+, it otherwise gives SecurityException
         // due to dex files and setReadOnly seems to have no effect unless it it here.
-        val pluginDirectory = File(context.getExternalFilesDir(null), "plugins")
-        if (!pluginDirectory.exists()) {
-            pluginDirectory.mkdirs() // Ensure the plugins directory exists
+        val pluginDirectory = withContext(Dispatchers.IO) {
+            File(context.getExternalFilesDir(null), "plugins").also { directory ->
+                if (!directory.exists()) {
+                    directory.mkdirs()
+                }
+            }
         }
 
         // Make sure all local plugins are fully refreshed.
         removeKey(PLUGINS_KEY_LOCAL)
 
-        sortedPlugins?.sortedBy { it.name }?.amap { file ->
+        val localPlugins = sortedPlugins?.sortedBy { it.name }.orEmpty()
+        localPlugins.forEachIndexed { index, file ->
+            withContext(Dispatchers.IO) {
             try {
                 val destinationFile = File(pluginDirectory, file.name)
 
@@ -561,6 +582,8 @@ object PluginManager {
                 Log.e(TAG, "Failed to copy the file")
                 logError(t)
             }
+            }
+            if (index < localPlugins.lastIndex) delay(150)
         }
 
         loadedLocalPlugins = true
@@ -596,93 +619,91 @@ object PluginManager {
         currentlyLoading = fileName
         Log.i(TAG, "Loading plugin: $data")
 
-        return try {
-            // In case of Android 14+ then
+        return withContext(Dispatchers.IO) {
             try {
-                // Set the file as read-only and log if it fails
-                if (!file.setReadOnly()) {
-                    Log.e(TAG, "Failed to set read-only on plugin file: ${file.name}")
+                // In case of Android 14+ then
+                try {
+                    if (!file.setReadOnly()) {
+                        Log.e(TAG, "Failed to set read-only on plugin file: ${file.name}")
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Failed to set dex as read-only")
+                    logError(t)
                 }
-            } catch (t: Throwable) {
-                Log.e(TAG, "Failed to set dex as read-only")
-                logError(t)
-            }
 
-            val loader = PathClassLoader(filePath, context.classLoader)
-            var manifest: BasePlugin.Manifest
-            loader.getResourceAsStream("manifest.json").use { stream ->
-                if (stream == null) {
-                    Log.e(TAG, "Failed to load plugin  $fileName: No manifest found")
-                    return false
+                val loader = PathClassLoader(filePath, context.classLoader)
+                val manifest = loader.getResourceAsStream("manifest.json").use { stream ->
+                    if (stream == null) {
+                        Log.e(TAG, "Failed to load plugin  $fileName: No manifest found")
+                        return@withContext false
+                    }
+                    InputStreamReader(stream).use { reader ->
+                        parseJson<BasePlugin.Manifest>(reader.readText())
+                    }
                 }
-                InputStreamReader(stream).use { reader ->
-                    manifest = parseJson<BasePlugin.Manifest>(reader.readText())
+
+                val name: String = manifest.name ?: "NO NAME".also {
+                    Log.d(TAG, "No manifest name for ${data.internalName}")
                 }
-            }
+                val version: Int = manifest.version ?: PLUGIN_VERSION_NOT_SET.also {
+                    Log.d(TAG, "No manifest version for ${data.internalName}")
+                }
 
-            val name: String = manifest.name ?: "NO NAME".also {
-                Log.d(TAG, "No manifest name for ${data.internalName}")
-            }
-            val version: Int = manifest.version ?: PLUGIN_VERSION_NOT_SET.also {
-                Log.d(TAG, "No manifest version for ${data.internalName}")
-            }
+                @Suppress("UNCHECKED_CAST")
+                val pluginClass: Class<*> =
+                    loader.loadClass(manifest.pluginClassName) as Class<out BasePlugin?>
+                val pluginInstance: BasePlugin =
+                    pluginClass.getDeclaredConstructor().newInstance() as BasePlugin
 
-            @Suppress("UNCHECKED_CAST")
-            val pluginClass: Class<*> =
-                loader.loadClass(manifest.pluginClassName) as Class<out BasePlugin?>
-            val pluginInstance: BasePlugin =
-                pluginClass.getDeclaredConstructor().newInstance() as BasePlugin
+                setPluginData(data.copy(version = version))
 
-            // Sets with the proper version
-            setPluginData(data.copy(version = version))
+                if (plugins.containsKey(filePath)) {
+                    Log.i(TAG, "Plugin with name $name already exists")
+                    return@withContext true
+                }
 
-            if (plugins.containsKey(filePath)) {
-                Log.i(TAG, "Plugin with name $name already exists")
-                return true
-            }
+                pluginInstance.filename = file.absolutePath
+                if (manifest.requiresResources) {
+                    Log.d(TAG, "Loading resources for ${data.internalName}")
+                    // based on https://stackoverflow.com/questions/7483568/dynamic-resource-loading-from-other-apk
+                    val assets = AssetManager::class.java.getDeclaredConstructor().newInstance()
+                    val addAssetPath =
+                        AssetManager::class.java.getMethod("addAssetPath", String::class.java)
+                    addAssetPath.invoke(assets, file.absolutePath)
 
-            pluginInstance.filename = file.absolutePath
-            if (manifest.requiresResources) {
-                Log.d(TAG, "Loading resources for ${data.internalName}")
-                // based on https://stackoverflow.com/questions/7483568/dynamic-resource-loading-from-other-apk
-                val assets = AssetManager::class.java.getDeclaredConstructor().newInstance()
-                val addAssetPath =
-                    AssetManager::class.java.getMethod("addAssetPath", String::class.java)
-                addAssetPath.invoke(assets, file.absolutePath)
-
-                @Suppress("DEPRECATION")
-                (pluginInstance as? Plugin)?.resources = Resources(
-                    assets,
-                    context.resources.displayMetrics,
-                    context.resources.configuration
+                    @Suppress("DEPRECATION")
+                    (pluginInstance as? Plugin)?.resources = Resources(
+                        assets,
+                        context.resources.displayMetrics,
+                        context.resources.configuration
+                    )
+                }
+                synchronized(plugins) {
+                    plugins[filePath] = pluginInstance
+                }
+                synchronized(classLoaders) {
+                    classLoaders[loader] = pluginInstance
+                }
+                synchronized(urlPlugins) {
+                    urlPlugins[data.url ?: filePath] = pluginInstance
+                }
+                if (pluginInstance is Plugin) {
+                    pluginInstance.load(context)
+                } else {
+                    pluginInstance.load()
+                }
+                Log.i(TAG, "Loaded plugin ${data.internalName} successfully")
+                currentlyLoading = null
+                true
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to load $file: ${Log.getStackTraceString(e)}")
+                showToast(
+                    context.getString(R.string.plugin_load_fail).format(fileName),
+                    Toast.LENGTH_LONG
                 )
+                currentlyLoading = null
+                false
             }
-            synchronized(plugins) {
-                plugins[filePath] = pluginInstance
-            }
-            synchronized(classLoaders) {
-                classLoaders[loader] = pluginInstance
-            }
-            synchronized(urlPlugins) {
-                urlPlugins[data.url ?: filePath] = pluginInstance
-            }
-            if (pluginInstance is Plugin) {
-                pluginInstance.load(context)
-            } else {
-                pluginInstance.load()
-            }
-            Log.i(TAG, "Loaded plugin ${data.internalName} successfully")
-            currentlyLoading = null
-            true
-        } catch (e: Throwable) {
-            Log.e(TAG, "Failed to load $file: ${Log.getStackTraceString(e)}")
-            showToast(
-                // context.getActivity(), // we are not always on the main thread
-                context.getString(R.string.plugin_load_fail).format(fileName),
-                Toast.LENGTH_LONG
-            )
-            currentlyLoading = null
-            false
         }
     }
 
@@ -835,11 +856,7 @@ object PluginManager {
         ___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(activity)
         afterPluginsLoadedEvent.invoke(false)
 
-        val urls = (getKey<Array<RepositoryData>>(REPOSITORIES_KEY)
-            ?: emptyArray()) + PREBUILT_REPOSITORIES
-        val onlinePlugins = urls.toList().amap {
-            getRepoPlugins(it) ?: emptyList()
-        }.flatten().distinctBy { it.plugin.url }
+        val onlinePlugins = getAllOnlinePlugins()
 
         val allPlugins = getPluginsOnline().flatMap { savedData ->
             onlinePlugins
@@ -851,7 +868,7 @@ object PluginManager {
 
         val updatedPlugins = mutableListOf<String>()
 
-        allPlugins.amap { pluginData ->
+        allPlugins.forEachIndexed { index, pluginData ->
             if (pluginData.isDisabled) {
                 Log.e(
                     "PluginManager",
@@ -860,7 +877,9 @@ object PluginManager {
                 unloadPlugin(pluginData.savedData.filePath)
             } else {
                 val existingFile = File(pluginData.savedData.filePath)
-                if (existingFile.exists()) existingFile.delete()
+                withContext(Dispatchers.IO) {
+                    if (existingFile.exists()) existingFile.delete()
+                }
 
                 if (downloadPlugin(
                         activity,
@@ -874,22 +893,21 @@ object PluginManager {
                     updatedPlugins.add(pluginData.onlineData.plugin.name)
                 }
             }
-        }.also {
-            main {
-                val message = if (updatedPlugins.isNotEmpty()) {
-                    activity.getString(R.string.plugins_updated_manually, updatedPlugins.size)
-                } else {
-                    activity.getString(R.string.no_plugins_updated_manually)
-                }
-                showToast(message, Toast.LENGTH_LONG)
-
-                val notificationText = UiText.StringResource(
-                    R.string.plugins_updated_manually,
-                    listOf(updatedPlugins.size)
-                )
-                createNotification(activity, notificationText, updatedPlugins)
-
+            if (index < allPlugins.lastIndex) delay(150)
+        }
+        main {
+            val message = if (updatedPlugins.isNotEmpty()) {
+                activity.getString(R.string.plugins_updated_manually, updatedPlugins.size)
+            } else {
+                activity.getString(R.string.no_plugins_updated_manually)
             }
+            showToast(message, Toast.LENGTH_LONG)
+
+            val notificationText = UiText.StringResource(
+                R.string.plugins_updated_manually,
+                listOf(updatedPlugins.size)
+            )
+            createNotification(activity, notificationText, updatedPlugins)
         }
 
         loadedOnlinePlugins = true

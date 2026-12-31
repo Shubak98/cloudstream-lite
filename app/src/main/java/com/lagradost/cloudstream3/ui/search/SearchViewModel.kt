@@ -229,18 +229,25 @@ class SearchViewModel : ViewModel() {
             lastQuery = query
 
             withContext(Dispatchers.IO) { // This interrupts UI otherwise
-                repos.filter { a ->
+                val activeRepos = repos.filter { a ->
                     (ignoreSettings || (providersActive.isEmpty() || providersActive.contains(a.name))) && (!isQuickSearch || a.hasQuickSearch)
-                }.amap { a -> // Parallel
-                    val search = if (isQuickSearch) a.quickSearch(query) else a.search(query, 1)
-                    if (currentSearchIndex != currentIndex) return@amap
-                    if (search is Resource.Success) {
-                        val searchValue = search.value
-                        expandableSearches[a.name] =
-                            ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
+                }
+
+                activeRepos.chunked(2).forEach { repoBatch ->
+                    val results = repoBatch.amap { api ->
+                        api to (if (isQuickSearch) api.quickSearch(query) else api.search(query, 1))
                     }
 
-                    _currentSearch.postValue(expandableSearches)
+                    for ((api, search) in results) {
+                        if (currentSearchIndex != currentIndex) return@withContext
+                        if (search is Resource.Success) {
+                            val searchValue = search.value
+                            expandableSearches[api.name] =
+                                ExpandableSearchList(searchValue.items, 1, searchValue.hasNext)
+                        }
+
+                        _currentSearch.postValue(expandableSearches)
+                    }
                 }
 
                 if (currentSearchIndex != currentIndex) return@withContext // this should prevent rewrite of existing data bug
