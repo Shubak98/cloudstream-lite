@@ -1053,6 +1053,7 @@ open class FullScreenPlayer : AbstractPlayerFragment<FragmentPlayerBinding>(
             playerLock.isGone = !isShowing
             playerGoBackHolder.isGone = isGone
             playerSourcesBtt.isGone = isGone
+            playerTvBtt.isGone = isGone
             shadowOverlay.isGone = isGone
             playerSkipEpisode.isClickable = !isGone
         }

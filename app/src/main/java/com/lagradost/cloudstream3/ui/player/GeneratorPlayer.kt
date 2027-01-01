@@ -2,6 +2,7 @@ package com.lagradost.cloudstream3.ui.player
 
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.app.Dialog
 import android.app.PendingIntent
 import android.content.Context
@@ -11,15 +12,21 @@ import android.graphics.Bitmap
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.text.Spanned
 import android.util.Log
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.AbsListView
 import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.SeekBar
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -59,6 +66,7 @@ import com.lagradost.cloudstream3.LoadResponse.Companion.getTMDbId
 import com.lagradost.cloudstream3.MainActivity
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.TvType
+import com.lagradost.cloudstream3.USER_AGENT
 import com.lagradost.cloudstream3.amap
 import com.lagradost.cloudstream3.databinding.DialogOnlineSubtitlesBinding
 import com.lagradost.cloudstream3.databinding.FragmentPlayerBinding
@@ -106,6 +114,8 @@ import com.lagradost.cloudstream3.ui.subtitles.SubtitlesFragmentDialog2
 import com.lagradost.cloudstream3.utils.AppContextUtils.getShortSeasonText
 import com.lagradost.cloudstream3.utils.AppContextUtils.html
 import com.lagradost.cloudstream3.utils.AppContextUtils.sortSubs
+import com.lagradost.cloudstream3.utils.CloudCastClient
+import com.lagradost.cloudstream3.utils.CloudCastSubtitle
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
 import com.lagradost.cloudstream3.utils.Coroutines.runOnMainThread
 import com.lagradost.cloudstream3.utils.DataStoreHelper
@@ -226,6 +236,289 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     override fun embeddedSubtitlesFetched(subtitles: List<SubtitleData>) {
         viewModel.addSubtitles(subtitles.toSet())
+    }
+
+    private fun sendToCloudCast() {
+        val ctx = context ?: return
+        val client = CloudCastClient(ctx)
+        lifecycleScope.launch {
+            try {
+                val savedTv = client.getSavedTvBaseUrl()
+                if (savedTv != null && client.isReachable(savedTv)) {
+                    connectToCloudCast(savedTv)
+                    return@launch
+                }
+
+                val devices = client.discover()
+                when (devices.size) {
+                    1 -> connectToCloudCast(devices.single())
+                    else -> showCloudCastPicker(devices)
+                }
+            } catch (e: Exception) {
+                showToast(e.message ?: ctx.getString(R.string.cloudcast_tv_not_found))
+                showCloudCastPicker(emptyList())
+            }
+        }
+    }
+
+    private fun showCloudCastPicker(devices: List<String>) {
+        val ctx = context ?: return
+        if (devices.isEmpty()) {
+            showManualCloudCastDialog()
+            return
+        }
+
+        val deviceLabels = devices.map { it.removePrefix("http://").removePrefix("https://") }
+        AlertDialog.Builder(ctx, R.style.AlertDialogCustom)
+            .setTitle(R.string.cloudcast_choose_tv)
+            .setItems(deviceLabels.toTypedArray()) { _, index ->
+                connectToCloudCast(devices[index])
+            }
+            .setNeutralButton(R.string.cloudcast_manual_ip) { _, _ ->
+                showManualCloudCastDialog()
+            }
+            .setNegativeButton(R.string.cancel, null)
+            .show()
+    }
+
+    private fun showManualCloudCastDialog() {
+        val ctx = context ?: return
+        val client = CloudCastClient(ctx)
+        val addressInput = EditText(ctx).apply {
+            hint = "192.168.1.20"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+            client.getSavedTvBaseUrl()?.let { setText(it) }
+        }
+        val dialog = AlertDialog.Builder(ctx, R.style.AlertDialogCustom)
+            .setTitle(R.string.cloudcast_manual_ip)
+            .setView(addressInput)
+            .setNegativeButton(R.string.cancel, null)
+            .setPositiveButton(R.string.cloudcast_connect, null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val address = addressInput.text?.toString().orEmpty()
+                lifecycleScope.launch {
+                    if (client.isReachable(address)) {
+                        dialog.dismiss()
+                        connectToCloudCast(address)
+                    } else {
+                        addressInput.error = ctx.getString(R.string.cloudcast_invalid_ip)
+                    }
+                }
+            }
+        }
+        dialog.show()
+    }
+
+    private fun connectToCloudCast(tvBaseUrl: String) {
+        val ctx = context ?: return
+        val selected = currentSelectedLink
+        val videoUrl = selected?.first?.url ?: selected?.second?.uri?.toString()
+        if (videoUrl.isNullOrBlank()) {
+            showToast(R.string.unexpected_error)
+            return
+        }
+
+        val extractorLink = selected?.first
+        val headers = extractorLink?.headers?.toMutableMap() ?: mutableMapOf()
+        if (headers.keys.none { it.equals("Referer", ignoreCase = true) }) {
+            headers["Referer"] = extractorLink?.referer.orEmpty()
+        }
+        if (headers.keys.none { it.equals("User-Agent", ignoreCase = true) }) {
+            headers["User-Agent"] = USER_AGENT
+        }
+
+        val subtitles = viewModel.state.subtitles
+            .filter { it.origin == SubtitleOrigin.URL && it.url.isNotBlank() }
+            .map { subtitle ->
+                CloudCastSubtitle(
+                    url = subtitle.getFixedUrl(),
+                    label = subtitle.name.trim(),
+                    lang = subtitle.languageCode ?: subtitle.originalName,
+                    mimeType = subtitle.mimeType,
+                    headers = subtitle.headers
+                )
+            }
+        val selectedSubtitle = player.getCurrentPreferredSubtitle()
+        val title = playerBinding?.playerVideoTitle?.text?.toString()
+            ?.takeIf(String::isNotBlank)
+            ?: extractorLink?.name
+            ?: ctx.getString(R.string.app_name)
+        val position = player.getPosition() ?: 0L
+        val wasPlaying = player.getIsPlaying()
+        val client = CloudCastClient(ctx)
+
+        lifecycleScope.launch {
+            if (wasPlaying) player.handleEvent(CSPlayerEvent.Pause)
+            try {
+                client.sendToTv(
+                    tvBaseUrl = tvBaseUrl,
+                    url = videoUrl,
+                    headers = headers,
+                    title = title,
+                    subtitles = subtitles,
+                    positionMs = position
+                )
+                client.saveTvBaseUrl(tvBaseUrl)
+                showCloudCastRemote(tvBaseUrl, title, subtitles, selectedSubtitle)
+            } catch (e: Exception) {
+                if (wasPlaying) player.handleEvent(CSPlayerEvent.Play)
+                showToast(e.message ?: ctx.getString(R.string.unexpected_error))
+            }
+        }
+    }
+
+    private fun showCloudCastRemote(
+        tvBaseUrl: String,
+        title: String,
+        subtitles: List<CloudCastSubtitle>,
+        selectedSubtitle: SubtitleData?,
+    ) {
+        val ctx = context ?: return
+        val client = CloudCastClient(ctx)
+        val density = ctx.resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).toInt()
+
+        val root = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+        }
+        val statusText = TextView(ctx).apply {
+            text = title
+            gravity = Gravity.CENTER
+            textSize = 16f
+        }
+        val progress = SeekBar(ctx).apply { max = 1000 }
+        val controls = LinearLayout(ctx).apply {
+            gravity = Gravity.CENTER
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val backButton = Button(ctx).apply { text = "-10s" }
+        val playButton = Button(ctx).apply { text = ctx.getString(R.string.pause) }
+        val forwardButton = Button(ctx).apply { text = "+10s" }
+        controls.addView(backButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+        controls.addView(playButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+        controls.addView(forwardButton, LinearLayout.LayoutParams(0, dp(48), 1f))
+
+        val subtitleSelector = Spinner(ctx)
+        val subtitleLabels = listOf(ctx.getString(R.string.cloudcast_subtitle_off)) +
+            subtitles.map { it.label }
+        subtitleSelector.adapter = ArrayAdapter(
+            ctx,
+            android.R.layout.simple_spinner_dropdown_item,
+            subtitleLabels
+        )
+        val selectedIndex = subtitles.indexOfFirst {
+            it.url == selectedSubtitle?.getFixedUrl()
+        } + 1
+        subtitleSelector.setSelection(selectedIndex.coerceAtLeast(0))
+
+        val stopButton = Button(ctx).apply { text = ctx.getString(R.string.cloudcast_stop_tv) }
+        root.addView(statusText, LinearLayout.LayoutParams(-1, dp(38)))
+        root.addView(progress, LinearLayout.LayoutParams(-1, dp(48)))
+        root.addView(controls, LinearLayout.LayoutParams(-1, dp(52)))
+        root.addView(subtitleSelector, LinearLayout.LayoutParams(-1, dp(48)))
+        root.addView(stopButton, LinearLayout.LayoutParams(-1, dp(48)))
+
+        val dialog = AlertDialog.Builder(ctx, R.style.AlertDialogCustom)
+            .setTitle(R.string.cloudcast_remote)
+            .setView(root)
+            .create()
+        var remotePosition = 0L
+        var remoteDuration = 0L
+        var remotePlaying = true
+        var draggingProgress = false
+        var initializingSubtitleSelector = true
+
+        fun updateProgress(target: Long) {
+            if (remoteDuration <= 0L || draggingProgress) return
+            progress.progress =
+                ((target.coerceIn(0L, remoteDuration) * progress.max) / remoteDuration).toInt()
+        }
+
+        fun control(action: String, value: Any? = null, onSuccess: (() -> Unit)? = null) {
+            lifecycleScope.launch {
+                try {
+                    client.sendControl(tvBaseUrl, action, value)
+                    onSuccess?.invoke()
+                } catch (e: Exception) {
+                    statusText.text = e.message ?: ctx.getString(R.string.cloudcast_disconnected)
+                }
+            }
+        }
+
+        playButton.setOnClickListener {
+            val action = if (remotePlaying) "pause" else "play"
+            control(action) {
+                remotePlaying = !remotePlaying
+                playButton.text = ctx.getString(
+                    if (remotePlaying) R.string.pause else R.string.home_play
+                )
+            }
+        }
+        backButton.setOnClickListener {
+            control("seek", (remotePosition - 10_000L).coerceAtLeast(0L))
+        }
+        forwardButton.setOnClickListener {
+            val target = remotePosition + 10_000L
+            control("seek", if (remoteDuration > 0L) target.coerceAtMost(remoteDuration) else target)
+        }
+        progress.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onStartTrackingTouch(seekBar: SeekBar) {
+                draggingProgress = true
+            }
+
+            override fun onProgressChanged(seekBar: SeekBar, value: Int, fromUser: Boolean) = Unit
+
+            override fun onStopTrackingTouch(seekBar: SeekBar) {
+                draggingProgress = false
+                if (remoteDuration > 0L) {
+                    remotePosition = remoteDuration * seekBar.progress / seekBar.max
+                    control("seek", remotePosition)
+                }
+            }
+        })
+        subtitleSelector.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+
+            override fun onItemSelected(
+                parent: android.widget.AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long,
+            ) {
+                if (initializingSubtitleSelector) return
+                control("subtitle", subtitles.getOrNull(position - 1)?.url ?: "off")
+            }
+        }
+        subtitleSelector.post { initializingSubtitleSelector = false }
+        stopButton.setOnClickListener {
+            control("stop") { dialog.dismiss() }
+        }
+
+        dialog.show()
+        dialog.window?.setLayout(dp(360), ViewGroup.LayoutParams.WRAP_CONTENT)
+        val pollingJob = lifecycleScope.launch {
+            while (isActive && dialog.isShowing) {
+                try {
+                    val status = client.getStatus(tvBaseUrl)
+                    remotePosition = status.optLong("positionMs", status.optLong("position", 0L))
+                    remoteDuration = status.optLong("durationMs", status.optLong("duration", 0L))
+                    remotePlaying = status.optBoolean("isPlaying", status.optBoolean("playing", false))
+                    statusText.text = title
+                    updateProgress(remotePosition)
+                    playButton.text = ctx.getString(
+                        if (remotePlaying) R.string.pause else R.string.home_play
+                    )
+                } catch (_: Exception) {
+                    statusText.text = ctx.getString(R.string.cloudcast_disconnected)
+                }
+                delay(2000)
+            }
+        }
+        dialog.setOnDismissListener { pollingJob.cancel() }
     }
 
     override fun onTracksInfoChanged() {
@@ -2382,6 +2675,10 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         binding.playerLoadingGoBack.setOnClickListener {
             exitPlayer()
+        }
+
+        playerBinding?.playerTvBtt?.setOnClickListener {
+            sendToCloudCast()
         }
 
         playerBinding?.downloadHeader?.setOnClickListener {

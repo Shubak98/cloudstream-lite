@@ -56,6 +56,17 @@
     <string name="play_movie_button">Play Movie</string>
     <string name="play_trailer_button">Play Trailer</string>
     <string name="play_livestream_button">Play Livestream</string>
+    <string name="cloudcast_tv_button">TV</string>
+    <string name="cloudcast_send_to_tv">Send to TV</string>
+    <string name="cloudcast_choose_tv">Choose CloudCast TV</string>
+    <string name="cloudcast_manual_ip">Enter TV IP address</string>
+    <string name="cloudcast_connect">Connect</string>
+    <string name="cloudcast_remote">CloudCast TV Remote</string>
+    <string name="cloudcast_disconnected">TV connection lost</string>
+    <string name="cloudcast_stop_tv">Stop TV</string>
+    <string name="cloudcast_subtitle_off">Off</string>
+    <string name="cloudcast_tv_not_found">No CloudCast TV found. Enter its IP address.</string>
+    <string name="cloudcast_invalid_ip">Could not connect to that TV address.</string>
     <string name="play_torrent_button">Stream Torrent</string>
     <string name="play_full_series_button">Play Full Series</string>
     <string name="torrent_info">This video is a Torrent, this means that your video activity can be tracked.\nMake sure you understand Torrenting before continuing.</string>
