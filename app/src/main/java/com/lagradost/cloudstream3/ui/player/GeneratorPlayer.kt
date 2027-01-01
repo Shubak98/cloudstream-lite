@@ -1026,6 +1026,7 @@ class GeneratorPlayer : FullScreenPlayer() {
 
 
     override fun showMirrorsDialogue() {
+        viewModel.resumeLinkExtraction()
         try {
             currentSelectedSubtitles = player.getCurrentPreferredSubtitle()
             //println("CURRENT SELECTED :$currentSelectedSubtitles of $currentSubs")
@@ -1627,6 +1628,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         context?.let { ctx ->
             LastSourcePrefs.remember(ctx, getCurrentProviderApiName(), sourceName)
         }
+        viewModel.stopBackgroundLinkExtractionIfReady()
         consecutiveAutoSwitchFailures = 0
         currentLinkWasAutoSwitched = false
     }
@@ -1757,7 +1759,7 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     override fun hasNextMirror(): Boolean {
-        return getNextLink() != null
+        return getNextLink() != null || viewModel.canResumeLinkExtraction()
     }
 
     override fun nextMirror() {
@@ -1766,7 +1768,11 @@ class GeneratorPlayer : FullScreenPlayer() {
 
         val nextLink = getNextLink()
         if (nextLink == null) {
-            noLinksFound()
+            if (viewModel.resumeLinkExtraction()) {
+                showMirrorsDialogue()
+            } else {
+                noLinksFound()
+            }
             return
         }
 

@@ -50,6 +50,7 @@ import com.lagradost.cloudstream3.ui.settings.extensions.REPOSITORIES_KEY
 import com.lagradost.cloudstream3.ui.settings.extensions.RepositoryData
 import com.lagradost.cloudstream3.utils.AppContextUtils.getApiProviderLangSettings
 import com.lagradost.cloudstream3.utils.AppUtils.parseJson
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 import com.lagradost.cloudstream3.utils.Coroutines.main
 import com.lagradost.cloudstream3.utils.ExtractorApi
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
@@ -287,6 +288,7 @@ object PluginManager {
     @InternalAPI
     @Throws
     suspend fun ___DO_NOT_CALL_FROM_A_PLUGIN_updateAllOnlinePluginsAndLoadThem(activity: Activity) {
+        if (!PlaybackFocusGuard.registerCurrentBackgroundJob()) return
         assertNonRecursiveCallstack()
 
         // Load all plugins as fast as possible!
@@ -364,6 +366,7 @@ object PluginManager {
         activity: Activity,
         mode: AutoDownloadMode
     ) {
+        if (!PlaybackFocusGuard.registerCurrentBackgroundJob()) return
         assertNonRecursiveCallstack()
 
         val newDownloadPlugins = mutableListOf<String>()
@@ -849,6 +852,7 @@ object PluginManager {
     @InternalAPI
     @Throws
     suspend fun ___DO_NOT_CALL_FROM_A_PLUGIN_manuallyReloadAndUpdatePlugins(activity: Activity) {
+        if (!PlaybackFocusGuard.registerCurrentBackgroundJob()) return
         assertNonRecursiveCallstack()
 
         showToast(activity.getString(R.string.starting_plugin_update_manually), Toast.LENGTH_LONG)

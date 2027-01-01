@@ -14,6 +14,7 @@ import androidx.work.WorkerParameters
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.utils.AppContextUtils.createNotificationChannel
 import com.lagradost.cloudstream3.utils.BackupUtils
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
 import java.util.concurrent.TimeUnit
 
@@ -78,6 +79,8 @@ class BackupWorkManager(val context: Context, workerParams: WorkerParameters) :
             .setSmallIcon(R.drawable.ic_cloudstream_monochrome_big)
 
     override suspend fun doWork(): Result {
+        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return Result.retry()
+
         context.createNotificationChannel(
             BACKUP_CHANNEL_ID,
             BACKUP_CHANNEL_NAME,

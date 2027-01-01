@@ -18,6 +18,7 @@ import com.lagradost.cloudstream3.mvvm.launchSafe
 import com.lagradost.cloudstream3.ui.APIRepository
 import com.lagradost.cloudstream3.ui.home.HomeViewModel
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 import com.lagradost.cloudstream3.utils.DataStoreHelper.currentAccount
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -79,7 +80,9 @@ class SearchViewModel : ViewModel() {
     ) {
         currentSearchIndex++
         onGoingSearch?.cancel()
+        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return
         onGoingSearch = search(query, providersActive, ignoreSettings, isQuickSearch)
+            .also(PlaybackFocusGuard::registerBackgroundJob)
     }
 
     fun updateHistory() = ioSafe {
@@ -97,7 +100,8 @@ class SearchViewModel : ViewModel() {
      */
     fun fetchSuggestions(query: String) {
         suggestionJob?.cancel()
-        
+        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return
+
         if (query.isBlank() || query.length < 2) {
             _searchSuggestions.postValue(emptyList())
             return
@@ -105,9 +109,10 @@ class SearchViewModel : ViewModel() {
         
         suggestionJob = ioSafe {
             delay(300) // Debounce
+            if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@ioSafe
             val suggestions = SearchSuggestionApi.getSuggestions(query)
             _searchSuggestions.postValue(suggestions)
-        }
+        }.also(PlaybackFocusGuard::registerBackgroundJob)
     }
 
     /**
@@ -122,51 +127,54 @@ class SearchViewModel : ViewModel() {
 
     // ExpandableHomepageList because the home adapter is reused in the search fragment
     suspend fun expandAndReturn(name: String): HomeViewModel.ExpandableHomepageList? {
+        if (!PlaybackFocusGuard.registerCurrentBackgroundJob()) return null
         if (lock.contains(name)) return null
         val query = lastQuery ?: return null
         val repo = repos.find { it.name == name } ?: return null
 
         lock += name
 
-        expandableSearches[name]?.let { current ->
-            debugAssert({ !current.hasNext }) {
-                "Expand called when not needed"
-            }
-
-            val nextPage = current.currentPage + 1
-            val next = repo.search(query, nextPage)
-            if (next is Resource.Success) {
-                val nextValue = next.value
-                expandableSearches[name]?.apply {
-                    this.hasNext = nextValue.hasNext
-                    this.currentPage = nextPage
-
-                    debugWarning({ nextValue.items.any { outer -> this.list.any { it.url == outer.url } } }) {
-                        "Expanded search contained an item that was previously already in the list.\nQuery = $query, ${nextValue.items} = ${this.list}"
-                    }
-
-                    // just to be sure we are not adding the same shit for some reason
-                    // Avoids weird behavior in the recyclerview by recreating the list
-                    this.list = (this.list + nextValue.items).distinctBy { it.url }
-                } ?: debugWarning {
-                    "Expanded an item not in search load named $name, current list is ${expandableSearches.keys}"
+        try {
+            expandableSearches[name]?.let { current ->
+                debugAssert({ !current.hasNext }) {
+                    "Expand called when not needed"
                 }
-            } else {
-                current.hasNext = false
+
+                val nextPage = current.currentPage + 1
+                val next = repo.search(query, nextPage)
+                if (next is Resource.Success) {
+                    val nextValue = next.value
+                    expandableSearches[name]?.apply {
+                        this.hasNext = nextValue.hasNext
+                        this.currentPage = nextPage
+
+                        debugWarning({ nextValue.items.any { outer -> this.list.any { it.url == outer.url } } }) {
+                            "Expanded search contained an item that was previously already in the list.\nQuery = $query, ${nextValue.items} = ${this.list}"
+                        }
+
+                        // just to be sure we are not adding the same shit for some reason
+                        // Avoids weird behavior in the recyclerview by recreating the list
+                        this.list = (this.list + nextValue.items).distinctBy { it.url }
+                    } ?: debugWarning {
+                        "Expanded an item not in search load named $name, current list is ${expandableSearches.keys}"
+                    }
+                } else {
+                    current.hasNext = false
+                }
+
+                _searchResponse.postValue(Resource.Success(bundleSearch(expandableSearches)))
+                _currentSearch.postValue(expandableSearches)
             }
 
-            _searchResponse.postValue(Resource.Success(bundleSearch(expandableSearches)))
-            _currentSearch.postValue(expandableSearches)
+            val item = expandableSearches[name] ?: return null
+            return HomeViewModel.ExpandableHomepageList(
+                HomePageList(name, item.list),
+                item.currentPage,
+                item.hasNext
+            )
+        } finally {
+            lock -= name
         }
-
-        lock -= name
-
-        val item = expandableSearches[name] ?: return null
-        return HomeViewModel.ExpandableHomepageList(
-            HomePageList(name, item.list),
-            item.currentPage,
-            item.hasNext
-        )
     }
 
     private fun bundleSearch(lists: MutableMap<String, ExpandableSearchList>): ExpandableSearchList {
@@ -202,6 +210,7 @@ class SearchViewModel : ViewModel() {
         isQuickSearch: Boolean = false,
     ) =
         viewModelScope.launchSafe {
+            if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@launchSafe
             val currentIndex = currentSearchIndex
             if (query.length <= 1) {
                 clearSearch()
@@ -257,5 +266,5 @@ class SearchViewModel : ViewModel() {
 
                 _searchResponse.postValue(Resource.Success(list))
             }
-        }
+        }.also(PlaybackFocusGuard::registerBackgroundJob)
 }

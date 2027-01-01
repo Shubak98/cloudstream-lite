@@ -107,6 +107,7 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkPlayList
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.PLAYREADY_DRM_UUID
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 import com.lagradost.cloudstream3.utils.SubtitleHelper.fromTagToLanguageName
 import com.lagradost.cloudstream3.utils.WIDEVINE_DRM_UUID
 import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
@@ -647,9 +648,13 @@ class CS3IPlayer : IPlayer {
     override fun onStop() {
         Log.i(TAG, "onStop")
 
-        saveData()
-        if (!isAudioOnlyBackground) {
-            handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Player)
+        try {
+            saveData()
+            if (!isAudioOnlyBackground) {
+                handleEvent(CSPlayerEvent.Pause, PlayerEventSource.Player)
+            }
+        } finally {
+            PlaybackFocusGuard.exitPlaybackMode()
         }
         //releasePlayer()
     }
@@ -670,8 +675,12 @@ class CS3IPlayer : IPlayer {
     }
 
     override fun release() {
-        imageGenerator.release()
-        releasePlayer()
+        try {
+            imageGenerator.release()
+            releasePlayer()
+        } finally {
+            PlaybackFocusGuard.exitPlaybackMode()
+        }
     }
 
     override fun setPlaybackSpeed(speed: Float) {
@@ -1258,7 +1267,7 @@ class CS3IPlayer : IPlayer {
                     DefaultLoadControl.Builder()
                         .setTargetBufferBytes(16 * 1024 * 1024)
                         .setPrioritizeTimeOverSizeThresholds(false)
-                        .setBackBuffer(0, false)
+                        .setBackBuffer(5_000, false)
                         .setBufferDurationsMs(10_000, 25_000, 2_000, 4_000)
                         .build()
                 )

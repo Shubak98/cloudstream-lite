@@ -11,6 +11,7 @@ import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.mvvm.logError
 import com.lagradost.cloudstream3.mvvm.safe
 import com.lagradost.cloudstream3.mvvm.safeAsync
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 import com.lagradost.cloudstream3.plugins.PluginManager.getPluginSanitizedFileName
 import com.lagradost.cloudstream3.plugins.PluginManager.unloadPlugin
 import com.lagradost.cloudstream3.ui.settings.extensions.REPOSITORIES_KEY
@@ -164,6 +165,7 @@ object RepositoryManager {
     }
 
     suspend fun parseRepository(url: String): Repository? {
+        if (!PlaybackFocusGuard.registerCurrentBackgroundJob()) return null
         return safeAsync {
             withContext(Dispatchers.IO) {
                 // Take manifestVersion and such into account later
@@ -190,6 +192,7 @@ object RepositoryManager {
      * Gets all plugins from repositories and pairs them with the repository url
      */
     suspend fun getRepoPlugins(repositoryData: RepositoryData): List<PluginWrapper>? {
+        if (!PlaybackFocusGuard.registerCurrentBackgroundJob()) return null
         return withContext(Dispatchers.IO) {
             val repo = parseRepository(repositoryData.url) ?: return@withContext null
             val list = mutableListOf<PluginWrapper>()
@@ -208,6 +211,7 @@ object RepositoryManager {
         file: File,
         expectedFileHash: String?
     ): File? {
+        if (!PlaybackFocusGuard.registerCurrentBackgroundJob()) return null
         return safeAsync {
             withContext(Dispatchers.IO) {
                 val parentDir = file.parentFile ?: return@withContext null

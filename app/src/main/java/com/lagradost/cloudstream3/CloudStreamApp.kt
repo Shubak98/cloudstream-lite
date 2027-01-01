@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.os.Build
+import android.util.Log
 import android.widget.Toast
 import androidx.fragment.app.Fragment
 import androidx.fragment.app.FragmentActivity
@@ -68,6 +69,13 @@ class ExceptionHandler(
 }
 
 class CloudStreamApp : Application(), SingletonImageLoader.Factory {
+    private fun clearImageMemoryCache() {
+        try {
+            SingletonImageLoader.get(applicationContext).memoryCache?.clear()
+        } catch (exception: Exception) {
+            Log.e("CloudStreamApp", "Failed to clear Coil's memory cache", exception)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -84,6 +92,22 @@ class CloudStreamApp : Application(), SingletonImageLoader.Factory {
         }
 
         AppDebug.isDebug = BuildConfig.DEBUG
+    }
+
+    override fun onTrimMemory(level: Int) {
+        try {
+            clearImageMemoryCache()
+        } finally {
+            super.onTrimMemory(level)
+        }
+    }
+
+    override fun onLowMemory() {
+        try {
+            clearImageMemoryCache()
+        } finally {
+            super.onLowMemory()
+        }
     }
 
     override fun attachBaseContext(base: Context?) {

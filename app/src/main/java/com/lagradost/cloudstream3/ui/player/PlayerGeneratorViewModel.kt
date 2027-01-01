@@ -15,6 +15,7 @@ import com.lagradost.cloudstream3.ui.player.source_priority.QualityDataHelper
 import com.lagradost.cloudstream3.ui.player.source_priority.QualityDataHelper.getLinkPriority
 import com.lagradost.cloudstream3.ui.result.ResultEpisode
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.videoskip.SkipAPI
@@ -249,6 +250,9 @@ class PlayerGeneratorViewModel : ViewModel() {
     private var currentLoadingEpisodeId: Int? = null
 
     var forceClearCache = false
+    @Volatile
+    private var linkExtractionStoppedForPlayback = false
+    private var currentSourceTypes: Set<ExtractorLinkType> = LOADTYPE_INAPP
 
     fun setSubtitleYear(year: Int?) {
         _currentSubtitleYear.postValue(year)
@@ -333,6 +337,7 @@ class PlayerGeneratorViewModel : ViewModel() {
             }
     }
 
+    @Volatile
     private var currentJob: Job? = null
     private var currentStampJob: Job? = null
 
@@ -384,6 +389,8 @@ class PlayerGeneratorViewModel : ViewModel() {
     fun loadLinks(sourceTypes: Set<ExtractorLinkType> = LOADTYPE_INAPP) {
         Log.i(TAG, "loadLinks with generator=$generator and index=$episodeIndex")
         currentJob?.cancel()
+        linkExtractionStoppedForPlayback = false
+        currentSourceTypes = sourceTypes
         val index = episodeIndex
 
         // Clear old data and reset the state
@@ -404,25 +411,78 @@ class PlayerGeneratorViewModel : ViewModel() {
             )
         }
 
+        startLinkExtraction(
+            index = index,
+            stateInstance = state.instance,
+            sourceTypes = sourceTypes,
+            clearCache = forceClearCache
+        )
+    }
+
+    fun stopBackgroundLinkExtractionIfReady() {
+        if (state.subtitles.isEmpty() && state.loading is Resource.Loading) return
+        val job = currentJob?.takeIf { it.isActive } ?: return
+
+        linkExtractionStoppedForPlayback = true
+        currentJob = null
+        job.cancel()
+        modifyState {
+            if (loading is Resource.Loading) copy(loading = Resource.Success(Unit)) else this
+        }
+    }
+
+    fun canResumeLinkExtraction(): Boolean =
+        linkExtractionStoppedForPlayback && generator != null
+
+    fun resumeLinkExtraction(): Boolean {
+        if (!linkExtractionStoppedForPlayback || currentJob?.isActive == true) return false
+        val index = episodeIndex
+        val stateInstance = state.instance
+
+        linkExtractionStoppedForPlayback = false
+        modifyState {
+            if (instance == stateInstance) copy(loading = Resource.Loading()) else this
+        }
+        startLinkExtraction(
+            index = index,
+            stateInstance = stateInstance,
+            sourceTypes = currentSourceTypes,
+            clearCache = false
+        )
+        return true
+    }
+
+    private fun startLinkExtraction(
+        index: Int,
+        stateInstance: Int,
+        sourceTypes: Set<ExtractorLinkType>,
+        clearCache: Boolean
+    ) {
+        val currentGenerator = generator
         currentJob = viewModelScope.launchSafe {
             // Load more data
             val loadingState = safeApiCall {
-                generator?.generateLinks(
+                currentGenerator?.generateLinks(
                     sourceTypes = sourceTypes,
-                    clearCache = forceClearCache,
+                    clearCache = clearCache,
                     callback = { link ->
-                        if (isActive)
+                        if (isActive) {
                             modifyState {
-                                add(link)
+                                if (instance == stateInstance) add(link) else this
                             }
+                        }
                     },
                     isCasting = false,
                     offset = index,
                     subtitleCallback = { link ->
-                        if (isActive && isValidSubtitle(link))
+                        if (isActive && isValidSubtitle(link)) {
                             modifyState {
-                                add(link)
+                                if (instance == stateInstance) add(link) else this
                             }
+                            if (PlaybackFocusGuard.shouldDeferBackgroundWork()) {
+                                stopBackgroundLinkExtractionIfReady()
+                            }
+                        }
                     })
                 Unit
             }
@@ -433,7 +493,7 @@ class PlayerGeneratorViewModel : ViewModel() {
 
             /** Only mark as success if we have not skipped loading */
             modifyState {
-                if (!isActive) {
+                if (!isActive || instance != stateInstance) {
                     this
                 } else {
                     when (loading) {

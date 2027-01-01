@@ -21,6 +21,7 @@ import com.lagradost.cloudstream3.utils.Coroutines.ioWork
 import com.lagradost.cloudstream3.utils.DataStoreHelper
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getAllSubscriptions
 import com.lagradost.cloudstream3.utils.DataStoreHelper.getDub
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 import com.lagradost.cloudstream3.utils.UIHelper.colorFromAttribute
 import com.lagradost.cloudstream3.utils.downloader.DownloadUtils.getImageBitmapFromUrl
 import kotlinx.coroutines.withTimeoutOrNull
@@ -99,6 +100,8 @@ class SubscriptionWorkManager(val context: Context, workerParams: WorkerParamete
     }
 
     override suspend fun doWork(): Result {
+        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return Result.retry()
+
         try {
 //        println("Update subscriptions!")
             context.createNotificationChannel(
@@ -130,9 +133,11 @@ class SubscriptionWorkManager(val context: Context, workerParams: WorkerParamete
             // We need all plugins loaded.
             PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllOnlinePlugins(context)
             PluginManager.___DO_NOT_CALL_FROM_A_PLUGIN_loadAllLocalPlugins(context, false)
+            if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return Result.retry()
 
             subscriptions.amap { savedData ->
                 try {
+                    if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@amap null
                     val id = savedData.id ?: return@amap null
                     val api = getApiFromNameNull(savedData.apiName) ?: return@amap null
 
@@ -140,6 +145,7 @@ class SubscriptionWorkManager(val context: Context, workerParams: WorkerParamete
                     val response = withTimeoutOrNull(60_000) {
                         api.load(savedData.url) as? EpisodeResponse
                     } ?: return@amap null
+                    if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@amap null
 
                     val dubPreference =
                         getDub(id) ?: if (
@@ -173,6 +179,7 @@ class SubscriptionWorkManager(val context: Context, workerParams: WorkerParamete
                     )
 
                     if (shouldUpdate) {
+                        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@amap null
                         val updateHeader = savedData.name
                         val updateDescription = txt(
                             R.string.subscription_episode_released,
@@ -214,6 +221,7 @@ class SubscriptionWorkManager(val context: Context, workerParams: WorkerParamete
                 }
             }
 
+            if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return Result.retry()
             return Result.success()
         } catch (t: Throwable) {
             logError(t)

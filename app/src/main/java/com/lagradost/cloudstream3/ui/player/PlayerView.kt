@@ -68,6 +68,7 @@ import com.lagradost.cloudstream3.utils.UIHelper.popCurrentPage
 import com.lagradost.cloudstream3.utils.UIHelper.showSystemUI
 import com.lagradost.cloudstream3.utils.UserPreferenceDelegate
 import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 import java.net.SocketTimeoutException
 
 /**
@@ -755,13 +756,19 @@ class PlayerView @JvmOverloads constructor(
             is TracksChangedEvent -> callbacks?.onTracksInfoChanged()
             is EmbeddedSubtitlesFetchedEvent -> callbacks?.embeddedSubtitlesFetched(event.tracks)
             is ErrorEvent -> callbacks?.playerError(event.error) ?: playerError(event.error)
-            is PlayerReadyEvent -> callbacks?.playerReady()
+            is PlayerReadyEvent -> {
+                PlaybackFocusGuard.enterPlaybackMode(context)
+                callbacks?.playerReady()
+            }
             is RequestAudioFocusEvent -> requestAudioFocus()
             is EpisodeSeekEvent -> when (event.offset) {
                 -1 -> callbacks?.prevEpisode()
                 1 -> callbacks?.nextEpisode()
             }
             is StatusEvent -> {
+                if (event.isPlaying == CSPlayerLoading.IsPlaying) {
+                    PlaybackFocusGuard.enterPlaybackMode(context)
+                }
                 updateIsPlaying(wasPlaying = event.wasPlaying, isPlaying = event.isPlaying)
                 scheduleAutoHide()
                 callbacks?.playerStatusChanged()

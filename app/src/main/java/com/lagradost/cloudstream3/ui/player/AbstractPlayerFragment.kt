@@ -11,6 +11,7 @@ import androidx.media3.ui.SubtitleView
 import androidx.viewbinding.ViewBinding
 import com.lagradost.cloudstream3.R
 import com.lagradost.cloudstream3.ui.BaseFragment
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 
 enum class PlayerResize(@StringRes val nameRes: Int) {
     Fit(R.string.resize_fit),
@@ -112,6 +113,14 @@ abstract class AbstractPlayerFragment<T : ViewBinding>(
         playerHostView?.playerError(exception)
     }
 
+    override fun onDestroyView() {
+        try {
+            super.onDestroyView()
+        } finally {
+            PlaybackFocusGuard.exitPlaybackMode()
+        }
+    }
+
     /** Player fragments don't need system-bar padding adjustment by default. */
     override fun fixLayout(view: View) = Unit
 
@@ -130,8 +139,15 @@ abstract class AbstractPlayerFragment<T : ViewBinding>(
     }
 
     override fun onDestroy() {
-        playerHostView?.release()
-        super.onDestroy()
+        try {
+            playerHostView?.release()
+        } finally {
+            try {
+                super.onDestroy()
+            } finally {
+                PlaybackFocusGuard.exitPlaybackMode()
+            }
+        }
     }
 
     override fun onPause() {
@@ -140,8 +156,15 @@ abstract class AbstractPlayerFragment<T : ViewBinding>(
     }
 
     override fun onStop() {
-        playerHostView?.onStop()
-        super.onStop()
+        try {
+            playerHostView?.onStop()
+        } finally {
+            try {
+                super.onStop()
+            } finally {
+                PlaybackFocusGuard.exitPlaybackMode()
+            }
+        }
     }
 
     override fun onResume() {

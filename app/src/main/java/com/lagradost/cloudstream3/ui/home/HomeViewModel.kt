@@ -38,6 +38,7 @@ import com.lagradost.cloudstream3.utils.AppContextUtils.filterProviderByPreferre
 import com.lagradost.cloudstream3.utils.AppContextUtils.filterSearchResultByFilmQuality
 import com.lagradost.cloudstream3.utils.AppContextUtils.loadResult
 import com.lagradost.cloudstream3.utils.Coroutines.ioSafe
+import com.lagradost.cloudstream3.utils.PlaybackFocusGuard
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE
 import com.lagradost.cloudstream3.utils.DOWNLOAD_HEADER_CACHE_BACKUP
 import com.lagradost.cloudstream3.utils.DataStoreHelper
@@ -151,19 +152,23 @@ class HomeViewModel : ViewModel() {
     val preview: LiveData<Resource<Pair<Boolean, List<LoadResponse>>>> = _preview
 
     private fun loadResumeWatching() = viewModelScope.launchSafe {
+        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@launchSafe
         val resumeWatchingResult = getResumeWatching()
         if (isLayout(TV) && resumeWatchingResult != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             ioSafe {
-                // this WILL crash on non tvs, so keep this inside a try catch
-                activity?.addProgramsToContinueWatching(resumeWatchingResult)
-            }
+                if (!PlaybackFocusGuard.shouldDeferBackgroundWork()) {
+                    // this WILL crash on non tvs, so keep this inside a try catch
+                    activity?.addProgramsToContinueWatching(resumeWatchingResult)
+                }
+            }.also(PlaybackFocusGuard::registerBackgroundJob)
         }
         resumeWatchingResult?.let {
             _resumeWatching.postValue(it)
         }
-    }
+    }.also(PlaybackFocusGuard::registerBackgroundJob)
 
     fun loadStoredData(preferredWatchStatus: Set<WatchType>?) = viewModelScope.launchSafe {
+        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@launchSafe
         val watchStatusIds = withContext(Dispatchers.IO) {
             getAllWatchStateIds()?.map { id ->
                 Pair(id, getResultWatchState(id))
@@ -206,7 +211,7 @@ class HomeViewModel : ViewModel() {
                 .sortedBy { -it.latestUpdatedTime }
         }
         _bookmarks.postValue(Pair(true, list))
-    }
+    }.also(PlaybackFocusGuard::registerBackgroundJob)
 
     private var onGoingLoad: Job? = null
     private var isCurrentlyLoadingName: String? = null
@@ -214,7 +219,16 @@ class HomeViewModel : ViewModel() {
         //println("loaded ${api.name}")
         onGoingLoad?.cancel()
         isCurrentlyLoadingName = api.name
-        onGoingLoad = load(api)
+        val job = load(api)
+        onGoingLoad = job
+        job.invokeOnCompletion {
+            if (onGoingLoad === job) {
+                onGoingLoad = null
+                if (isCurrentlyLoadingName == api.name) {
+                    isCurrentlyLoadingName = null
+                }
+            }
+        }
     }
 
     data class ExpandableHomepageList(
@@ -231,54 +245,58 @@ class HomeViewModel : ViewModel() {
     val lock: MutableSet<String> = mutableSetOf()
 
     suspend fun expandAndReturn(name: String): ExpandableHomepageList? {
+        if (!PlaybackFocusGuard.registerCurrentBackgroundJob()) return null
         if (lock.contains(name)) return null
         lock += name
 
-        repo?.apply {
-            waitForHomeDelay()
+        try {
+            repo?.apply {
+                waitForHomeDelay()
 
-            expandable[name]?.let { current ->
-                debugAssert({ !current.hasNext }) {
-                    "Expand called when not needed"
-                }
+                expandable[name]?.let { current ->
+                    debugAssert({ !current.hasNext }) {
+                        "Expand called when not needed"
+                    }
 
-                val nextPage = current.currentPage + 1
-                val next = getMainPage(nextPage, mainPage.indexOfFirst { it.name == name })
-                if (next is Resource.Success) {
-                    next.value.filterNotNull().forEach { main ->
-                        main.items.forEach { newList ->
-                            val key = newList.name
-                            expandable[key]?.apply {
-                                hasNext = main.hasNext
-                                currentPage = nextPage
+                    val nextPage = current.currentPage + 1
+                    val next = getMainPage(nextPage, mainPage.indexOfFirst { it.name == name })
+                    if (next is Resource.Success) {
+                        next.value.filterNotNull().forEach { main ->
+                            main.items.forEach { newList ->
+                                val key = newList.name
+                                expandable[key]?.apply {
+                                    hasNext = main.hasNext
+                                    currentPage = nextPage
 
-                                debugWarning({ newList.list.any { outer -> this.list.list.any { it.url == outer.url } } }) {
-                                    "Expanded contained an item that was previously already in the list\n${list.name} = ${this.list.list}\n${newList.name} = ${newList.list}"
+                                    debugWarning({ newList.list.any { outer -> this.list.list.any { it.url == outer.url } } }) {
+                                        "Expanded contained an item that was previously already in the list\n${list.name} = ${this.list.list}\n${newList.name} = ${newList.list}"
+                                    }
+
+                                    this.list.list += newList.list
+                                    this.list.list.distinctBy { it.url } // just to be sure we are not adding the same shit for some reason
+                                } ?: debugWarning {
+                                    "Expanded an item not in main load named $key, current list is ${expandable.keys}"
                                 }
-
-                                this.list.list += newList.list
-                                this.list.list.distinctBy { it.url } // just to be sure we are not adding the same shit for some reason
-                            } ?: debugWarning {
-                                "Expanded an item not in main load named $key, current list is ${expandable.keys}"
                             }
                         }
+                    } else {
+                        current.hasNext = false
                     }
-                } else {
-                    current.hasNext = false
                 }
+                _page.postValue(Resource.Success(expandable))
             }
-            _page.postValue(Resource.Success(expandable))
+
+            return expandable[name]
+        } finally {
+            lock -= name
         }
-
-        lock -= name
-
-        return expandable[name]
     }
 
     // this is soo over engineered, but idk how I can make it clean without making the main api harder to use :pensive:
     fun expand(name: String) = viewModelScope.launchSafe {
+        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@launchSafe
         expandAndReturn(name)
-    }
+    }.also(PlaybackFocusGuard::registerBackgroundJob)
 
     // returns the amount of items added and modifies current
     private suspend fun updatePreviewResponses(
@@ -311,13 +329,16 @@ class HomeViewModel : ViewModel() {
 
     private var addJob: Job? = null
     fun loadMoreHomeScrollResponses() {
+        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return
         addJob = ioSafe {
+            if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@ioSafe
             updatePreviewResponses(previewResponses, previewResponsesAdded, currentShuffledList, 1)
             _preview.postValue(Resource.Success((previewResponsesAdded.size < currentShuffledList.size) to previewResponses))
-        }
+        }.also(PlaybackFocusGuard::registerBackgroundJob)
     }
 
     private fun load(api: MainAPI): Job = ioSafe {
+        if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@ioSafe
         repo = //if (api != null) {
             APIRepository(api)
         //} else {
@@ -414,7 +435,7 @@ class HomeViewModel : ViewModel() {
             else -> Unit
         }
         isCurrentlyLoadingName = null
-    }
+    }.also(PlaybackFocusGuard::registerBackgroundJob)
 
     fun click(callback: SearchClickCallback) {
         if (callback.action != SEARCH_ACTION_FOCUSED) {
@@ -505,6 +526,7 @@ class HomeViewModel : ViewModel() {
         fromUI: Boolean = false
     ) =
         ioSafe {
+            if (PlaybackFocusGuard.shouldDeferBackgroundWork()) return@ioSafe
             //println("trying to load $preferredApiName")
             // Since plugins are loaded in stages this function can get called multiple times.
             // The issue with this is that the homepage may be fetched multiple times while the first request is loading
@@ -549,5 +571,5 @@ class HomeViewModel : ViewModel() {
                 loadAndCancel(api)
             }
             reloadAccount()
-        }
+        }.also(PlaybackFocusGuard::registerBackgroundJob)
 }
