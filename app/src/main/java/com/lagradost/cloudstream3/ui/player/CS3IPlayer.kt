@@ -113,11 +113,13 @@ import com.lagradost.cloudstream3.utils.videoskip.VideoSkipStamp
 import com.lagradost.cloudstream4.AppSettings
 import kotlinx.coroutines.delay
 import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 import org.chromium.net.CronetEngine
 import java.io.File
 import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSession
@@ -227,6 +229,16 @@ class CS3IPlayer : IPlayer {
             eventHandler?.invoke(event)
         } else runOnMainThread {
             eventHandler?.invoke(event)
+        }
+
+    }
+
+    @MainThread
+    override fun stopAndClearMediaItems() {
+        exoPlayer?.apply {
+            playWhenReady = false
+            stop()
+            clearMediaItems()
         }
     }
 
@@ -668,7 +680,8 @@ class CS3IPlayer : IPlayer {
     }
 
     companion object {
-        private const val CRONET_TIMEOUT_MS = 15_000
+        private const val CRONET_TIMEOUT_MS = 20_000
+        private const val MINIMUM_HTTP_TIMEOUT_MS = 20_000
 
         /**
          * Single shared engine, to minimize the overhead of maintaining many as:
@@ -743,18 +756,26 @@ class CS3IPlayer : IPlayer {
 
         private var simpleCache: SimpleCache? = null
 
+        private fun createPlayerHttpClient(interceptor: Interceptor? = null): OkHttpClient {
+            return app.baseClient.newBuilder()
+                .connectTimeout(
+                    maxOf(app.baseClient.connectTimeoutMillis, MINIMUM_HTTP_TIMEOUT_MS),
+                    TimeUnit.MILLISECONDS
+                )
+                .readTimeout(
+                    maxOf(app.baseClient.readTimeoutMillis, MINIMUM_HTTP_TIMEOUT_MS),
+                    TimeUnit.MILLISECONDS
+                )
+                .apply { interceptor?.let { addInterceptor(it) } }
+                .build()
+        }
+
         /// Create a small factory for small things, no cache, no cronet
         private fun createOnlineSource(
             headers: Map<String, String>?,
             interceptor: Interceptor?
         ): HttpDataSource.Factory {
-            val client = if (interceptor == null) {
-                app.baseClient
-            } else {
-                app.baseClient.newBuilder()
-                    .addInterceptor(interceptor)
-                    .build()
-            }
+            val client = createPlayerHttpClient(interceptor)
             val source = OkHttpDataSource.Factory(client).setUserAgent(USER_AGENT)
 
             if (!headers.isNullOrEmpty()) {
@@ -809,7 +830,7 @@ class CS3IPlayer : IPlayer {
             val source = if (interceptor == null) {
                 if (engine == null) {
                     Log.d(TAG, "Using DefaultHttpDataSource for $link")
-                    OkHttpDataSource.Factory(app.baseClient).setUserAgent(userAgent)
+                    OkHttpDataSource.Factory(createPlayerHttpClient()).setUserAgent(userAgent)
                 } else {
                     Log.d(TAG, "Using CronetDataSource for $link")
                     CronetDataSource.Factory(engine, Executors.newSingleThreadExecutor())
@@ -821,9 +842,7 @@ class CS3IPlayer : IPlayer {
                 }
             } else {
                 Log.d(TAG, "Using OkHttpDataSource for $link")
-                val client = app.baseClient.newBuilder()
-                    .addInterceptor(interceptor)
-                    .build()
+                val client = createPlayerHttpClient(interceptor)
                 OkHttpDataSource.Factory(client).setUserAgent(userAgent)
             }
 
@@ -843,7 +862,10 @@ class CS3IPlayer : IPlayer {
         private fun Context.createOfflineSource(): DataSource.Factory {
             return DefaultDataSource.Factory(
                 this,
-                DefaultHttpDataSource.Factory().setUserAgent(USER_AGENT)
+                DefaultHttpDataSource.Factory()
+                    .setConnectTimeoutMs(MINIMUM_HTTP_TIMEOUT_MS)
+                    .setReadTimeoutMs(MINIMUM_HTTP_TIMEOUT_MS)
+                    .setUserAgent(USER_AGENT)
             )
         }
 
@@ -1234,27 +1256,11 @@ class CS3IPlayer : IPlayer {
                 .setSeekParameters(SeekParameters(toleranceBeforeUs, toleranceAfterUs))
                 .setLoadControl(
                     DefaultLoadControl.Builder()
-                        .setTargetBufferBytes(
-                            if (cacheSize <= 0) {
-                                DefaultLoadControl.DEFAULT_TARGET_BUFFER_BYTES
-                            } else {
-                                if (cacheSize > Int.MAX_VALUE) Int.MAX_VALUE else cacheSize.toInt()
-                            }
-                        )
-                        .setBackBuffer(
-                            30000,
-                            true
-                        )
-                        .setBufferDurationsMs(
-                            DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                            if (videoBufferMs <= 0) {
-                                DefaultLoadControl.DEFAULT_MAX_BUFFER_MS
-                            } else {
-                                videoBufferMs.toInt()
-                            },
-                            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
-                            DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
-                        ).build()
+                        .setTargetBufferBytes(16 * 1024 * 1024)
+                        .setPrioritizeTimeOverSizeThresholds(false)
+                        .setBackBuffer(0, false)
+                        .setBufferDurationsMs(10_000, 25_000, 2_000, 4_000)
+                        .build()
                 )
 
         // Because "Java rules" the media3 team hates to do open classes so we have to copy paste the entire thing to add a custom extractor
@@ -1524,6 +1530,7 @@ class CS3IPlayer : IPlayer {
                     when (playbackState) {
                         Player.STATE_READY -> {
                             onRenderFirst()
+                            event(PlayerReadyEvent())
                         }
 
                         else -> {}
@@ -1554,44 +1561,53 @@ class CS3IPlayer : IPlayer {
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
-                    // If the Network fails then ignore the exception if the duration is set.
-                    // This is to switch mirrors automatically if the stream has not been fetched, but
-                    // allow playing the buffer without internet as then the duration is fetched.
-                    when {
-                        error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
+                    try {
+                        // If the Network fails then ignore the exception if the duration is set.
+                        // This is to switch mirrors automatically if the stream has not been fetched, but
+                        // allow playing the buffer without internet as then the duration is fetched.
+                        when {
+                            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED
                                 && exoPlayer?.duration != TIME_UNSET -> {
-                            exoPlayer?.prepare()
-                        }
-
-                        error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> {
-                            // Re-initialize player at the current live window default position.
-                            exoPlayer?.seekToDefaultPosition()
-                            exoPlayer?.prepare()
-                        }
-
-                        // PlaylistStuckException usually happens when the player position is ahead of the live window.
-                        // Seek to the default location in that case
-                        error.cause is HlsPlaylistTracker.PlaylistStuckException -> {
-                            val position = exoPlayer?.currentPosition ?: exoPlayer?.duration ?: 0
-
-                            // Seek to live head
-                            val aheadOfLive = LiveHelper.getLiveManager(exoPlayer)?.getTimeAheadOfLive(position) ?: 0
-
-                            if (aheadOfLive > 100) {
-                                exoPlayer?.seekTo(position - aheadOfLive)
-                            } else {
-                                exoPlayer?.seekToDefaultPosition()
+                                exoPlayer?.prepare()
                             }
-                            exoPlayer?.prepare()
-                        }
 
+                            error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> {
+                                // Re-initialize player at the current live window default position.
+                                exoPlayer?.seekToDefaultPosition()
+                                exoPlayer?.prepare()
+                            }
 
-                        else -> {
-                            event(ErrorEvent(error))
+                            // PlaylistStuckException usually happens when the player position is ahead of the live window.
+                            // Seek to the default location in that case
+                            error.cause is HlsPlaylistTracker.PlaylistStuckException -> {
+                                val position = exoPlayer?.currentPosition ?: exoPlayer?.duration ?: 0
+
+                                // Seek to live head
+                                val aheadOfLive = LiveHelper.getLiveManager(exoPlayer)?.getTimeAheadOfLive(position) ?: 0
+
+                                if (aheadOfLive > 100) {
+                                    exoPlayer?.seekTo(position - aheadOfLive)
+                                } else {
+                                    exoPlayer?.seekToDefaultPosition()
+                                }
+                                exoPlayer?.prepare()
+                            }
+
+                            else -> {
+                                event(ErrorEvent(error))
+                            }
                         }
+                    } catch (outOfMemoryError: OutOfMemoryError) {
+                        Log.e(TAG, "Out of memory while handling playback error", outOfMemoryError)
+                        exoPlayer?.apply {
+                            playWhenReady = false
+                            stop()
+                            clearMediaItems()
+                        }
+                        event(ErrorEvent(outOfMemoryError))
+                    } finally {
+                        super.onPlayerError(error)
                     }
-
-                    super.onPlayerError(error)
                 }
 
                 //override fun onCues(cues: MutableList<Cue>) {

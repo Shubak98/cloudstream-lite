@@ -34,6 +34,7 @@ import androidx.core.text.toSpanned
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.Format.NO_VALUE
 import androidx.media3.common.MimeTypes
@@ -147,6 +148,8 @@ class GeneratorPlayer : FullScreenPlayer() {
         const val NOTIFICATION_ID = 2326
         const val CHANNEL_ID = 7340
         const val STOP_ACTION = "stopcs3"
+        private const val MAX_AUTO_SWITCH_FAILURES = 3
+        private const val SOURCE_SWITCH_COOLDOWN_MS = 600L
 
         private val generators = ConcurrentHashMap<String, VideoGenerator<*>>()
         fun newInstance(
@@ -180,6 +183,9 @@ class GeneratorPlayer : FullScreenPlayer() {
     private lateinit var sync: SyncViewModel
 
     private var currentSelectedLink: Pair<ExtractorLink?, ExtractorUri?>? = null
+    private var sourceLoadJob: Job? = null
+    private var currentLinkWasAutoSwitched = false
+    private var consecutiveAutoSwitchFailures = 0
     private var currentSelectedSubtitles: SubtitleData? = null
     private val currentMeta: Any? get() = viewModel.state.generatorState?.meta
     private val nextMeta: Any? get() = viewModel.state.generatorState?.nextMeta
@@ -497,8 +503,15 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
     }
 
-    private fun loadLink(link: VideoLink?, sameEpisode: Boolean) {
+    private fun loadLink(
+        link: VideoLink?,
+        sameEpisode: Boolean,
+        automaticSourceSwitch: Boolean = false
+    ) {
         if (link == null) return
+        sourceLoadJob?.cancel()
+        sourceLoadJob = null
+        currentLinkWasAutoSwitched = automaticSourceSwitch
         isPlayerActive.set(true)
         // manage UI
         binding?.playerLoadingOverlay?.isVisible = false
@@ -1581,10 +1594,33 @@ class GeneratorPlayer : FullScreenPlayer() {
                     "isPlaying=${player.getIsPlaying()}", exception
         )
 
+        if (exception is OutOfMemoryError) {
+            player.stopAndClearMediaItems()
+        }
+
+        if (currentLinkWasAutoSwitched) {
+            currentLinkWasAutoSwitched = false
+            consecutiveAutoSwitchFailures++
+            if (consecutiveAutoSwitchFailures >= MAX_AUTO_SWITCH_FAILURES) {
+                player.stopAndClearMediaItems()
+                showToast(
+                    "$MAX_AUTO_SWITCH_FAILURES sources failed — please pick another source",
+                    Toast.LENGTH_SHORT
+                )
+                showMirrorsDialogue()
+                return
+            }
+        }
+
         if (!hasNextMirror()) {
             viewModel.forceClearCache = true
         }
         super.playerError(exception)
+    }
+
+    override fun playerReady() {
+        consecutiveAutoSwitchFailures = 0
+        currentLinkWasAutoSwitched = false
     }
 
     private fun noLinksFound() {
@@ -1705,17 +1741,27 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     override fun nextMirror() {
+        sourceLoadJob?.cancel()
+        sourceLoadJob = null
+
         val nextLink = getNextLink()
         if (nextLink == null) {
             noLinksFound()
             return
         }
 
-        loadLink(nextLink.link, true)
+        sourceLoadJob = viewLifecycleOwner.lifecycleScope.launch {
+            player.stopAndClearMediaItems()
+            delay(SOURCE_SWITCH_COOLDOWN_MS)
+            sourceLoadJob = null
+            loadLink(nextLink.link, true, automaticSourceSwitch = true)
+        }
     }
 
     override fun onDestroy() {
         ResultFragment.updateUI()
+        sourceLoadJob?.cancel()
+        sourceLoadJob = null
         currentVerifyLink?.cancel()
         super.onDestroy()
     }
@@ -2212,6 +2258,10 @@ class GeneratorPlayer : FullScreenPlayer() {
 
     @MainThread
     fun releasePlayer() {
+        sourceLoadJob?.cancel()
+        sourceLoadJob = null
+        currentLinkWasAutoSwitched = false
+        consecutiveAutoSwitchFailures = 0
         player.release()
         currentSelectedSubtitles = null
         currentSelectedLink = null

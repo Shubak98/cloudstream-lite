@@ -126,6 +126,7 @@ class PlayerView @JvmOverloads constructor(
         fun exitedPipMode() {}
         fun hasNextMirror(): Boolean = false
         fun nextMirror() {}
+        fun playerReady() {}
         fun onDownload(event: DownloadEvent) {}
         fun playerError(exception: Throwable) {}
         /** Called after [PlayerView] finishes its own player-attached setup (MediaSession, ExoPlayer view). */
@@ -754,6 +755,7 @@ class PlayerView @JvmOverloads constructor(
             is TracksChangedEvent -> callbacks?.onTracksInfoChanged()
             is EmbeddedSubtitlesFetchedEvent -> callbacks?.embeddedSubtitlesFetched(event.tracks)
             is ErrorEvent -> callbacks?.playerError(event.error) ?: playerError(event.error)
+            is PlayerReadyEvent -> callbacks?.playerReady()
             is RequestAudioFocusEvent -> requestAudioFocus()
             is EpisodeSeekEvent -> when (event.offset) {
                 -1 -> callbacks?.prevEpisode()

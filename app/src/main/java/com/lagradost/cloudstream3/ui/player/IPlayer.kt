@@ -107,6 +107,10 @@ data class TracksChangedEvent(
     override val source: PlayerEventSource = PlayerEventSource.Player
 ) : PlayerEvent()
 
+data class PlayerReadyEvent(
+    override val source: PlayerEventSource = PlayerEventSource.Player,
+) : PlayerEvent()
+
 /** Event from player to give all embedded subtitles */
 data class EmbeddedSubtitlesFetchedEvent(
     val tracks: List<SubtitleData>,
@@ -266,6 +270,7 @@ interface IPlayer {
     fun release()
 
     /** Get if player is actually used */
+    fun stopAndClearMediaItems()
     fun isActive(): Boolean
 
     fun getVideoTracks(): CurrentTracks
