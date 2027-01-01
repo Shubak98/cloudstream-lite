@@ -398,6 +398,20 @@
 
                 </LinearLayout>
 
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/player_cloudcast_tv_btn"
+                    style="@style/VideoButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="48dp"
+                    android:layout_gravity="top|end"
+                    android:layout_marginTop="8dp"
+                    android:layout_marginEnd="8dp"
+                    android:contentDescription="@string/cloudcast_send_to_tv"
+                    android:minWidth="48dp"
+                    android:text="@string/cloudcast_tv_button"
+                    android:visibility="visible"
+                    app:icon="@drawable/cast"
+                    app:iconSize="20dp" />
 
             </FrameLayout>
 

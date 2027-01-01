@@ -1427,6 +1427,16 @@ class GeneratorPlayer : FullScreenPlayer() {
                 var currentHiddenFooter: View? = null
                 var filteredLinks: List<DisplayLink> = emptyList()
 
+                val cloudCastFooter: TextView =
+                    layoutInflater.inflate(R.layout.sort_bottom_footer_add_choice, null) as TextView
+                cloudCastFooter.text = ctx.getString(R.string.cloudcast_send_to_tv)
+                cloudCastFooter.setOnClickListener {
+                    sourceDialog.dismissSafe(activity)
+                    selectSourceDialog = null
+                    sendToCloudCast()
+                }
+                providerList.addFooterView(cloudCastFooter, null, false)
+
                 fun refreshLinks(qualityProfile: Int) {
                     val currentLinkUsed = currentSelectedLink
                     // Always display current linkFooter
@@ -2678,6 +2688,9 @@ class GeneratorPlayer : FullScreenPlayer() {
         }
 
         playerBinding?.playerTvBtt?.setOnClickListener {
+            sendToCloudCast()
+        }
+        playerBinding?.playerCloudcastTvBtn?.setOnClickListener {
             sendToCloudCast()
         }
 
