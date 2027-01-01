@@ -1136,7 +1136,7 @@ class GeneratorPlayer : FullScreenPlayer() {
                 fun refreshLinks(qualityProfile: Int) {
                     val currentLinkUsed = currentSelectedLink
                     // Always display current linkFooter
-                    val sortedLinks = viewModel.state.sortLinks(qualityProfile)
+                    val sortedLinks = getSortedLinks(qualityProfile)
 
                     filteredLinks = sortedLinks.filter { it.shouldUseLink || it.link == currentLinkUsed }
 
@@ -1619,13 +1619,33 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     override fun playerReady() {
+        val sourceName = currentSelectedLink?.let { (extractorLink, uri) ->
+            extractorLink?.source?.takeIf(String::isNotBlank)
+                ?: extractorLink?.name?.takeIf(String::isNotBlank)
+                ?: uri?.name
+        }
+        context?.let { ctx ->
+            LastSourcePrefs.remember(ctx, getCurrentProviderApiName(), sourceName)
+        }
         consecutiveAutoSwitchFailures = 0
         currentLinkWasAutoSwitched = false
     }
 
+    private fun getCurrentProviderApiName(): String? {
+        val generatorState = viewModel.state.generatorState ?: return null
+        return (generatorState.meta as? ResultEpisode)?.apiName
+            ?: generatorState.response?.apiName
+    }
+
+    private fun getSortedLinks(qualityProfile: Int): List<DisplayLink> {
+        val links = viewModel.state.sortLinks(qualityProfile)
+        val ctx = context ?: return links
+        return LastSourcePrefs.prioritize(ctx, getCurrentProviderApiName(), links)
+    }
+
     private fun noLinksFound() {
         viewModel.forceClearCache = true
-        val hiddenLinks = viewModel.state.sortLinks(currentQualityProfile).count { !it.shouldUseLink }
+        val hiddenLinks = getSortedLinks(currentQualityProfile).count { !it.shouldUseLink }
 
         context?.let { ctx ->
             // Display that there are hidden links to the user.
@@ -1650,7 +1670,7 @@ class GeneratorPlayer : FullScreenPlayer() {
             return
         }
 
-        val links = viewModel.state.sortLinks(currentQualityProfile)
+        val links = getSortedLinks(currentQualityProfile)
 
         val firstAvailableLink = links.firstOrNull { it.shouldUseLink }?.link
         if (firstAvailableLink == null) {
@@ -1729,7 +1749,7 @@ class GeneratorPlayer : FullScreenPlayer() {
     }
 
     private fun getNextLink(): DisplayLink? {
-        val links = viewModel.state.sortLinks(currentQualityProfile)
+        val links = getSortedLinks(currentQualityProfile)
         val currentIndex = links.indexOfFirst { it.link == currentSelectedLink }
         val nextPotentialLink =
             links.withIndex().firstOrNull { it.index > currentIndex && it.value.shouldUseLink }
@@ -2411,7 +2431,7 @@ class GeneratorPlayer : FullScreenPlayer() {
         observe(viewModel.currentLinks) { (_, instance) ->
             if (instance != viewModel.state.instance) return@observe // Outdated observe
 
-            val sortedLinks = viewModel.state.sortLinks(currentQualityProfile)
+            val sortedLinks = getSortedLinks(currentQualityProfile)
             val usableLinks = sortedLinks.count { link -> link.shouldUseLink }
 
             val turnVisible = usableLinks > 0 && viewModel.generator?.canSkipLoading == true
