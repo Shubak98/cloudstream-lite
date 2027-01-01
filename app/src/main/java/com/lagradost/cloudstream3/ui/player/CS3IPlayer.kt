@@ -236,7 +236,7 @@ class CS3IPlayer : IPlayer {
     @MainThread
     override fun stopAndClearMediaItems() {
         exoPlayer?.apply {
-            playWhenReady = false
+            pause()
             stop()
             clearMediaItems()
         }
@@ -759,11 +759,11 @@ class CS3IPlayer : IPlayer {
         private fun createPlayerHttpClient(interceptor: Interceptor? = null): OkHttpClient {
             return app.baseClient.newBuilder()
                 .connectTimeout(
-                    maxOf(app.baseClient.connectTimeoutMillis, MINIMUM_HTTP_TIMEOUT_MS),
+                    maxOf(app.baseClient.connectTimeoutMillis, MINIMUM_HTTP_TIMEOUT_MS).toLong(),
                     TimeUnit.MILLISECONDS
                 )
                 .readTimeout(
-                    maxOf(app.baseClient.readTimeoutMillis, MINIMUM_HTTP_TIMEOUT_MS),
+                    maxOf(app.baseClient.readTimeoutMillis, MINIMUM_HTTP_TIMEOUT_MS).toLong(),
                     TimeUnit.MILLISECONDS
                 )
                 .apply { interceptor?.let { addInterceptor(it) } }
@@ -1600,7 +1600,7 @@ class CS3IPlayer : IPlayer {
                     } catch (outOfMemoryError: OutOfMemoryError) {
                         Log.e(TAG, "Out of memory while handling playback error", outOfMemoryError)
                         exoPlayer?.apply {
-                            playWhenReady = false
+                            pause()
                             stop()
                             clearMediaItems()
                         }
